@@ -3,6 +3,6 @@
 /2_increment_better_prompt/.streamlit/secrets.toml
 /3_increment_better_crawling_and_parent_retriever/.streamlit/secrets.toml
 /4_increment_contextual_retrieval/.streamlit/secrets.toml
-/deployed_version/.streamlit/secrets.toml
-
+/5_increment_hybrid_retriever/.streamlit/secrets.toml
+/6_increment_reranker_FINAL_increment/.streamlit/secrets.toml
 /.idea/workspace.xml

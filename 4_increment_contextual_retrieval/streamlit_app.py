@@ -21,15 +21,23 @@ from typing_extensions import List
 import smtplib, ssl, html
 from email.message import EmailMessage
 from helper.academicCloudEmbeddings import AcademicCloudEmbeddings
-st.set_page_config(page_title="StudIT‑Chatbot", page_icon="💬", layout="centered")
+
+# =========================
+# Streamlit Config
+# =========================
+st.set_page_config(
+    page_title="StudIT-Chatbot",
+    page_icon="💬",
+    layout="centered",
+)
 
 # ----------------------------------------------------------------------
-# 1.   Logging‑Utility (ein JSONL‑Eintrag pro Chat‑Nachricht)
+# 1.   Logging‑Utility
 # ----------------------------------------------------------------------
 LOG_DIR = "chat_logs"
 pathlib.Path(LOG_DIR).mkdir(exist_ok=True)
 
-if "chat_id" not in st.session_state:   # UUID je Browser‑Session
+if "chat_id" not in st.session_state:   # ID for every session
     st.session_state.chat_id = str(uuid.uuid4())
 
 def write_log(role: str, content: str) -> None:
@@ -44,7 +52,7 @@ def write_log(role: str, content: str) -> None:
         f.write(json.dumps(entry, ensure_ascii=False) + "\n")
 
 # ----------------------------------------------------------------------
-# 2.   Prompt‑Vorlage für RAG‑Antworten
+# 2.   Prompt‑Template / System‑Rules
 # ----------------------------------------------------------------------
 BASE_RULES = dedent("""/no_think
     Du bist der hilfreiche StudIT‑Assistent der Universität Göttingen.
@@ -117,7 +125,7 @@ BASE_RULES = dedent("""/no_think
     HALLUZINIERE NICHT.\n""")
 
 # ----------------------------------------------------------------------
-# 3.   Vektor‑Datenbank + LLM‑Instanz
+# 3.   Vektor‑Store + Retriever + LLM
 # ----------------------------------------------------------------------
 VECTORSTORE_PATH = "faiss_child_index"
 
@@ -163,19 +171,14 @@ llm = init_chat_model(
 # 4.   LangGraph‑State + Retrieval‑Tool
 # ----------------------------------------------------------------------
 class State(MessagesState):
-    context: List[Document] # für spätere Anzeige der Quellen
-    asked: bool = False  # ob eine Rückfrage gestellt wurde
-    current_tool_docs: List[Document] = [] # für spätere Anzeige der Quellen
+    context: List[Document]
+    asked: bool = False
+    current_tool_docs: List[Document] = []
 
 @tool(response_format="content_and_artifact")
 def retrieve(query: str):
     """Sucht passende Wiki‑Dokumente per FAISS und liefert sie zurück."""
     docs = retriever.get_relevant_documents(query)
-    print(f"\n📄 RETRIEVED CONTEXTS  (k={len(docs)})")
-    for i, d in enumerate(docs, 1):
-        print(f"\n─── DOC {i} ─────────────────────────────────")
-        print("metadata:", json.dumps(d.metadata, ensure_ascii=False, indent=2))
-        print("content:\n", d.page_content)
     serialized = "\n\n".join(
         (f"Source: {d.metadata}\nContent: {d.page_content}") for d in docs
     )
@@ -200,15 +203,11 @@ tools = ToolNode([retrieve, ask])
 
 def generate(state: State):
     """Zweiter LLM-Aufruf: nutzt Kontext und gibt finale Antwort."""
-    # 1. Dokumente aus Tools sammeln
     recent_tool_msgs = [m for m in reversed(state["messages"]) if m.type == "tool"]
     ctx_blocks = "\n\n".join(m.content for m in recent_tool_msgs)
 
-    # 2. Basis-Prompt
     messages = [SystemMessage(BASE_RULES)]
 
-    # 3. Kontext als separate Assistant-Message hinzufügen
-    # 3. Kontext als separate Assistant‑Message hinzufügen
     if ctx_blocks:
         messages.append(
             AIMessage(content=f"""
@@ -221,30 +220,27 @@ def generate(state: State):
                         """)
         )
 
-    # 4. Gesprächsverlauf (Human + AI‑Turns OHNE Tool‑Calls)
     for m in state["messages"]:
         if m.type == "human":
             messages.append(m)
         elif m.type == "ai" and not getattr(m, "tool_calls", None):
             messages.append(m)
 
-    # 5. Finaler Aufruf
     resp = llm.invoke(messages)
 
-    # 6. Dokumente speichern
     ctx_docs = []
     for tm in reversed(state["messages"]):
         if tm.type == "tool":
             artifacts = getattr(tm, "artifact", None)
             if artifacts:
                 ctx_docs.extend(artifacts)
-            break  # Nur den letzten Tool-Call verwenden
+            break
 
     return {"messages": [resp], "context": ctx_docs, "current_tool_docs": ctx_docs}
 
 
 # ----------------------------------------------------------------------
-# 5.   Graph‑Definition (Query → ggf. Tool → Answer)
+# 5.   Graph‑definition (Query → ggf. Tool → Answer)
 # ----------------------------------------------------------------------
 @st.cache_resource(show_spinner="Initialisiere Modelle…")
 def build_graph():
@@ -263,11 +259,11 @@ def build_graph():
             return "generate"
 
         elif last_tool == "ask":
-            if state.get("asked"):  # Schon gefragt → abbrechen
+            if state.get("asked"):
                 return END
             else:
                 state["asked"] = True
-                return END  # War erste Frage → auf Antwort warten
+                return END
         return END
 
     g.add_node(generate)
@@ -284,7 +280,7 @@ def build_graph():
     g.add_conditional_edges("tools", tool_decider, {"generate": "generate", END: END})
     g.add_edge("generate", END)
 
-    return g.compile(checkpointer=MemorySaver())  # MemorySaver = Zustands‑Cache
+    return g.compile(checkpointer=MemorySaver())
 
 graph = build_graph()
 config = {"configurable": {"thread_id": "abc123"}}
@@ -296,7 +292,7 @@ st.title("StudIT‑Chatbot")
 st.logo("helper/images/uni_logo.png")
 
 # ----------------------------------------------------------
-# Einmalige Willkommens‑Nachricht (nicht im Verlauf speichern)
+# Welcome message
 # ----------------------------------------------------------
 with st.chat_message("assistant"):
     st.markdown(
@@ -305,7 +301,7 @@ with st.chat_message("assistant"):
         "Sollte ich eine Frage nicht beantworten können oder deine Anfrage noch mehr Service benötigt als ich leisten kann, kannst du auch direkt über den \"Support-Ticket öffnen\" Button ein Ticket an den Support schreiben."
     )
 
-# Session‑State‑Initialisierung
+# Session‑State
 for key, default in {
     "messages": [],
     "support_form_visible": False,
@@ -314,58 +310,36 @@ for key, default in {
 }.items():
     st.session_state.setdefault(key, default)
 
-# Bisherige Chat‑Nachrichten anzeigen
 for m in st.session_state.messages:
     with st.chat_message(m["role"]):
         st.markdown(m["content"])
 
 # ----------------------------------------------------------
-# Nutzer‑Eingabe → Graph → Antwort
+# user input + graph execution + response
 # ----------------------------------------------------------
 if user_input := st.chat_input("Frag mich etwas …",  key="main_chat"):
-    print(f"\n🟢 USER → {user_input}")
-    # 1) Nutzer‑Nachricht speichern + loggen
+
     st.session_state.messages.append({"role": "user", "content": user_input})
     write_log("user", user_input)
     with st.chat_message("user"):
         st.markdown(user_input)
 
-    # 2) Graph ausführen
+    # execute graph (retrieval + answer generation)
     with st.spinner("Denke nach…"):
         result = graph.invoke({"messages": st.session_state.messages}, config=config)
 
-    # 3) Antwort speichern + loggen
     ai_msg = result["messages"][-1].content
-    print("\n🤖 BOT ←\n", ai_msg)
     st.session_state.messages.append({"role": "assistant", "content": ai_msg})
     write_log("assistant", ai_msg)
     with st.chat_message("assistant"):
         st.markdown(ai_msg)
 
-    ######################################################################
-    #  ### NEW CODE: build & store the compact RAG report  ###############
-    ######################################################################
-    # Gather up to 4 retrieved passages (already limited to k=4)
     retrieved_contexts = [
         doc.page_content if hasattr(doc, "page_content") else doc.get("page_content", "")
         for doc in result.get("current_tool_docs", [])
     ]
 
-    # Build the JSON object
-    rag_report = {
-        "user_input": user_input,  # already have it
-        "reference": "",  # fill in if you have a gold answer
-        "retrieved_contexts": retrieved_contexts,
-        "response": ai_msg,
-    }
-
-    # Decide what you want to do with it – here we append to a second log file
-    rag_log_file = os.path.join(LOG_DIR, f"EVAL_{st.session_state.chat_id}_rag.jsonl")
-    print("► Saving RAG log…")
-    print(json.dumps(rag_report, ensure_ascii=False, indent=2))
-    ######################################################################
-
-    # 4) Quellen‑Expander
+    # sources
     if result.get("current_tool_docs"):
         st.markdown("### Quellen & Ausschnitte")
 
@@ -385,15 +359,13 @@ if user_input := st.chat_input("Frag mich etwas …",  key="main_chat"):
                 st.markdown(f"> {text[:400]}…")
 
 # ----------------------------------------------------------
-# Support‑Ticket‑Button (immer sichtbar)
+# Support‑Ticket‑Button
 # ----------------------------------------------------------
 if st.button("Support‑Ticket öffnen"):
-    # Vollständigen Chat dumpen
     chat_dump = "\n".join(f"{m['role'].title()}: {m['content']}"
                           for m in st.session_state.messages)
     st.session_state.support_full_chat = chat_dump
 
-    # 2‑3‑Satz‑Summary via LLM (oder leer, falls noch kein Chat)
     if st.session_state.messages:
         summary_prompt = (
             "Fasse den folgenden Dialog zwischen einem Nutzer und dem StudIT‑Chatbot "
@@ -407,7 +379,7 @@ if st.button("Support‑Ticket öffnen"):
     st.session_state.support_form_visible = True
 
 # ----------------------------------------------------------------------
-# E-Mail Versand
+# E-Mail
 # ----------------------------------------------------------------------
 def send_support_mail(subject: str, plain_body: str, html_body: str | None = None) -> None:
     """Versendet Plain‑Text + optional HTML an SUPPORT_TO."""
@@ -417,19 +389,19 @@ def send_support_mail(subject: str, plain_body: str, html_body: str | None = Non
     msg["Subject"] = subject
     msg["From"]    = cfg["SMTP_USER"]
     msg["To"]      = cfg["SUPPORT_TO"]
-    msg.set_content(plain_body)                 # Fallback‑Teil
+    msg.set_content(plain_body)
 
-    if html_body:                               # hübsche Variante
+    if html_body:                               # better looking html version
         msg.add_alternative(html_body, subtype="html")
 
     server, port = cfg["SMTP_SERVER"], int(cfg["SMTP_PORT"])
 
-    if port == 465:  # SMTPS
+    if port == 465:
         context = ssl.create_default_context()
         with smtplib.SMTP_SSL(server, port, context=context) as smtp:
             smtp.login(cfg["SMTP_USER"], cfg["SMTP_PASS"])
             smtp.send_message(msg)
-    else:            # STARTTLS (Port 587 bei WEB.DE zum Beispiel)
+    else:
         context = ssl.create_default_context()
         with smtplib.SMTP(server, port) as smtp:
             smtp.starttls(context=context)
@@ -438,7 +410,7 @@ def send_support_mail(subject: str, plain_body: str, html_body: str | None = Non
 
 
 # ----------------------------------------------------------------------
-# Support‑Formular (wird per State‑Flag angezeigt)
+# Support‑form
 # ----------------------------------------------------------------------
 def support_form() -> None:
     st.subheader("Support‑Anfrage")
@@ -451,7 +423,6 @@ def support_form() -> None:
     addition = st.text_area(addition_label, height=100)
 
     if st.button("Supportanfrage absenden"):
-        # Basis‑Validierung
         errors = []
         if not name.strip():  errors.append("Name darf nicht leer sein.")
         if not email.strip(): errors.append("E‑Mail‑Adresse darf nicht leer sein.")
@@ -462,7 +433,6 @@ def support_form() -> None:
                 st.error(err)
             return
 
-        # Mail‑Preview zusammenbauen
         chat_dump = "\n".join(f"{m['role'].title()}: {m['content']}"
                               for m in st.session_state.messages)
         summary = st.session_state.support_summary or addition.strip()
@@ -477,13 +447,11 @@ def support_form() -> None:
             f"{chat_dump}"
         )
 
-        # … innerhalb der support_form(), direkt vor send_support_mail():
-        plain_msg = full_msg  # schon vorbereitet
+        plain_msg = full_msg
 
-        # Zeilenumbrüche → <br>, bevor man in den f‑String geht
         summary_html = html.escape(summary).replace("\n", "<br>")
         addition_html = html.escape(addition).replace("\n", "<br>")
-        chat_html = html.escape(chat_dump)  # pre‑escaped; <pre> behält \n
+        chat_html = html.escape(chat_dump)
 
         html_msg = f"""
         <!DOCTYPE html>
@@ -525,7 +493,6 @@ def support_form() -> None:
         st.markdown("**Nachricht an StudIT:**")
         st.markdown(full_msg)
 
-        # Persistente Werte speichern & Formular schließen
         st.session_state.update(
             support_form_visible=False,
             support_name=name,

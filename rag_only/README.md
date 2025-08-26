@@ -1,156 +1,74 @@
-# Universität Göttingen: StudIT‑RAG‑Pipeline
+# README (BASIC RAG PIPELINE)
 
-Dieses Projekt implementiert eine **Retrieval‑Augmented Generation (RAG)**‑Pipeline mit LangChain, um Fragen rund um die StudIT‑Services der Georg‑August‑Universität Göttingen zu beantworten. Die Lösung besteht aus drei Jupyter‑Notebooks, die zusammen **Web‑Crawling**, **Dokumenten‑Indexierung** und **kontextuelle Antwortgenerierung** mit großen Sprachmodellen durchführen. Entstanden ist das System im Rahmen der Masterarbeit von Jakob Eilts.
+## What does this project do?
 
----
+It is a minimal Streamlit / LangChain RAG (Retrieval Augmented Generation) prototype:
 
-## Überblick über die Notebooks
+\- Crawls a predefined list of StudIT web pages  
+\- Extracts and cleans visible text into `langchain` `Document` objects  
+\- Splits content into overlapping chunks  
+\- Builds and saves a FAISS vector index with custom AcademicCloud embeddings (Embeddings Model from GWDG)  
+\- Loads the vector store and runs a retrieval → prompt → LLM answer flow  
+\- Returns answers with cited source URLs (deduplicated)  
 
-| Notebook                           | Zweck                                                                          |
-| ---------------------------------- | ------------------------------------------------------------------------------ |
-| `1_crawl.ipynb`                    | Crawlt Webseiten und speichert sichtbare Inhalte                               |
-| `2_chunk_and_store.ipynb`          | Zerteilt den Text, bettet ihn ein und speichert ihn in einem FAISS‑Vektorindex |
-| `3_retrieval_and_generation.ipynb` | Lädt den Index, ruft relevanten Kontext ab und generiert Antworten             |
+## Main files
 
----
+\- `rag_only/1_crawl.ipynb` \- Crawls URLs from `helper/list_of_all_html.py`, strips scripts/styles, stores cleaned `Document` objects as compressed pickle `docs.pkl.gz`.  
+\- `rag_only/2_chunk_and_store.ipynb` \- Loads `docs.pkl.gz`, splits into chunks (recursive splitter), embeds with `AcademicCloudEmbeddings`, saves FAISS index at `faiss_wiki_index/`.  
+\- `rag_only/3_retrieval_and_generation.ipynb` \- Loads FAISS index, builds a simple 2‑node LangGraph (retrieve → generate), applies a system prompt, returns structured answer plus sources.  
+\- `helper/academicCloudEmbeddings.py` \- Custom embedding client for Academic Cloud (OpenAI‑compatible embeddings endpoint).  
+\- `helper/list_of_all_html.py` \- Supplies the list of source URLs.  
 
-## 1. `1_crawl.ipynb` – Web‑Crawling
+## Data artifacts (expected)
 
-Dieses Notebook extrahiert Rohtext von einer vordefinierten Liste von URLs und serialisiert das Ergebnis.
+\- `docs.pkl.gz` \- Gzipped pickle list of `langchain.docstore.document.Document` objects (raw crawled pages).  
+\- `faiss_wiki_index/` \- Directory holding the saved FAISS index (vectors + metadata).  
 
-### Schritte
+## Retrieval flow (simplified)
 
-* **Nur sichtbaren Text extrahieren** mit `BeautifulSoup`; entfernt werden `<script>`, `<style>` usw.
-* **URLs anfragen und parsen** aus `helper.list_of_all_html.urls`.
-* **LangChain‑`Document`‑Objekte** für jede URL erstellen.
-* **Liste der `Document`s speichern** als komprimierte Pickle‑Datei: `docs.pkl.gz`.
+1. User question  
+2. Vector similarity search over chunk embeddings (default `similarity_search`)  
+3. Collected chunks concatenated as context  
+4. Prompt template injects context + question  
+5. Chat LLM (`meta-llama-3.1-8b-instruct` via GWDG) invoked with structured output schema  
+6. Postprocess sources: extract unique `url` metadata values  
+7. Return `{ answer, sources }`
 
-> **Ergebnis:** `docs.pkl.gz` – GZIP‑komprimierte Liste von LangChain‑Dokumenten inklusive URL‑Metadaten.
+## Graph structure
 
----
+\- `retrieve` node: FAISS `similarity_search(question)`  
+\- `generate` node: builds prompt, structured output (`AnswerWithSources`), replaces sources with metadata URLs  
+\- Compiled via `StateGraph` (LangGraph) into a linear pipeline  
 
-## 2. `2_chunk_and_store.ipynb` – Text‑Chunking & Indexierung
+## Secrets configuration
 
-Dieses Notebook bereitet die Rohdaten für die semantische Suche vor.
-
-### Schritte
-
-#### 1. Dokumente laden
-
-```python
-with gzip.open("docs.pkl.gz", "rb") as f:
-    docs = pickle.load(f)
-```
-
-#### 2. Dokumente zerteilen
-
-```python
-splitter = RecursiveCharacterTextSplitter(
-    chunk_size=1000,
-    chunk_overlap=200,
-    separators=["\n\n", "\n", " ", ""],
-)
-chunks = splitter.split_documents(docs)
-```
-
-#### 3. Einbettungen erzeugen & Vektorspeicher aufbauen
-
-* Einbettungen werden über die **AcademicCloud‑API der GWDG** erzeugt.
-* Indexierung erfolgt mit **FAISS** für schnelle Ähnlichkeitssuche.
-* Lokal gespeichert als `faiss_wiki_index`.
-
-```python
-store = FAISS.from_documents(chunks, embedder)
-store.save_local("faiss_wiki_index")
-```
-
-> **Ergebnis:** `faiss_wiki_index/` – Lokaler Vektorspeicher, bereit zum Laden.
-
----
-
-## 3. `3_retrieval_and_generation.ipynb` – Question Answering
-
-Dieses Notebook orchestriert **Retrieval und Generierung** mit LangChain + LangGraph.
-
-### 1. Prompt definieren
-
-Deutschsprachiger RAG‑Prompt mit Regeln:
-
-* Antworten bevorzugt auf Deutsch
-* Kurz, aber präzise
-* Bei Unsicherheit vertrauenswürdige Quellen vorschlagen
-
-```text
-Du bist der hilfreiche StudIT‑Assistent der Universität Göttingen.
-...
-Nutze den folgenden Kontext, um die Frage zu beantworten:
-{context}
-Frage: {question}
-Hilfreiche Antwort:
-```
-
-### 2. Vektorspeicher & LLM einrichten
-
-* FAISS‑Index laden
-* LLM laden: `meta‑llama‑3.1‑8b‑instruct` über die GWDG‑API
-
-```python
-vector_store = FAISS.load_local(...)
-llm = ChatOpenAI(...)
-```
-
-### 3. Graph‑State & Nodes definieren
-
-LangGraph steuert eine 2‑stufige Pipeline:
-
-1. `retrieve(state)`: Semantische Suche basierend auf der Benutzer‑Query.
-2. `generate(state)`: Antwort mithilfe des Prompts und des gefundenen Kontexts.
-
-```python
-graph_builder = StateGraph(State).add_sequence([retrieve, generate])
-graph = graph_builder.compile()
-```
-
-### 4. End‑to‑End‑QA ausführen
-
-```python
-question = "Welche Services bietet StudIT?"
-result = graph.invoke({"question": question})
-print(result["answer"])
-```
-
-> **Ausgabe:** Antwort auf Deutsch, abgeleitet aus dem relevanten Dokumentenkontext.
-
----
-
-## Benötigte Secrets
-
-Die folgenden Secrets sollten sicher in `.streamlit/secrets.toml` (oder einem ähnlichen Mechanismus) abgelegt werden:
+Create `.streamlit/secrets.toml` (used inside notebooks for `st.secrets[...]`):
 
 ```toml
-GWDG_API_KEY        = "your-api-key-here"
-BASE_URL_EMBEDDINGS = "https://your-embedding-endpoint"
-BASE_URL            = "https://your-llm-endpoint"
+GWDG_API_KEY = "YOUR_KEY"
+BASE_URL = "https://chat-ai.academiccloud.de/v1"
+BASE_URL_EMBEDDINGS = "https://chat-ai.academiccloud.de/v1/embeddings"
+# OPENAI_API_KEY optional if reusing GWDG key (code sets it from GWDG_API_KEY when missing)
 ```
 
----
+## Install and run
 
-## Anforderungen
+```bash
+# create and activate virtual environment
+python -m venv .venv
+source .venv/bin/activate    # macOS / Linux
 
-Installiere Pakete aus der requirements.txt
-`pip install -r requirements.txt`
+# install dependencies
+pip install -r requirements.txt
 
----
+# add .streamlit/secrets.toml (see above)
 
-## Zusammenfassung
+# 1. Crawl (creates docs.pkl.gz)
+jupyter notebook rag_only/1_crawl.ipynb   # or run all cells headless
 
-Dieses modulare RAG‑System
+# 2. Chunk + build FAISS (creates faiss_wiki_index/)
+jupyter notebook rag_only/2_chunk_and_store.ipynb
 
-* crawlt akademische Webinhalte,
-* wandelt Roh‑HTML in vektorisierte Wissenseinheiten um und
-* beantwortet Benutzerfragen durch LangChains Orchestrierung.
-
-Für andere Universitäten oder Domänen genügt es, …
-
-* die URL‑Liste in `1_crawl.ipynb` anzupassen und
-* das Prompt‑Template in `3_retrieval_and_generation.ipynb` zu verändern.
+# 3. Retrieval + generation demo
+jupyter notebook rag_only/3_retrieval_and_generation.ipynb
+```
